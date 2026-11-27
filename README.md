@@ -14,8 +14,9 @@ widget — now it's a click instead of a command I have to remember.
 
 ## Features
 
-- **Bar indicator** — a speedometer with the active limit (`Max`, `50 Mbit/s`,
-  `Limit active`). It switches to the warning color while a limit is in effect.
+- **Compact bar icon** — a single speedometer icon, like other widgets. It turns
+  into a slow speedometer in the warning color while a limit is in effect, is
+  dimmed while limits are switched off, and its tooltip shows the exact limits.
 - **One-click on/off** — right-click the bar icon (or use the switch in the panel)
   to pause all limits without losing them.
 - **Whole-computer limits** — separate download and upload sliders from
@@ -60,7 +61,7 @@ Until it is installed the widget works, but limits are only saved, not applied.
 | `+` | New profile (a copy of the current one) |
 | Right-click a profile | Rename or delete it |
 
-Hide the text next to the icon with the `showLabel` widget setting.
+Set the `showLabel` widget setting to `true` to also show the limit as text next to the icon.
 
 A command-line interface is included too:
 

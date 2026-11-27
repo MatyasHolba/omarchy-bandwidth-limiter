@@ -30,7 +30,7 @@ Panel {
   property string editMode: ""
   property string editTarget: ""
 
-  readonly property bool showLabel: setting("showLabel", true) !== false
+  readonly property bool showLabel: setting("showLabel", false) === true
   readonly property real globalDown: num(status.global ? status.global.down : 0)
   readonly property real globalUp: num(status.global ? status.global.up : 0)
   readonly property int limitedApps: Math.max(0, Math.round(num(status.limitedApps)))

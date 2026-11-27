@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.matyasholba.bandwidth-limiter",
   "name": "Bandwidth Limiter",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "MatyasHolba",
   "license": "MIT",
   "description": "Limit download and upload speed for the whole computer or for individual running apps.",
@@ -14,19 +14,19 @@
   },
   "barWidget": {
     "displayName": "Bandwidth Limiter",
-    "description": "Speedometer showing the active speed limit; click to set global and per-app download/upload limits.",
+    "description": "Compact speedometer icon that turns to the warning color while a limit is active; click to set global and per-app download/upload limits.",
     "category": "Network",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "showLabel": true
+      "showLabel": false
     },
     "schema": [
       {
         "key": "showLabel",
         "type": "boolean",
         "label": "Show the current limit next to the icon",
-        "defaultValue": true
+        "defaultValue": false
       }
     ]
   }
