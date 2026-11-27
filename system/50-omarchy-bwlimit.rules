@@ -1,0 +1,11 @@
+// Let @USER@, in an active local session, run the bandwidth limiter's root
+// helper without a password prompt. The helper validates all of its input and
+// can only add/remove the limiter's own tc qdiscs, IFB device and nft table.
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.policykit.exec" &&
+      action.lookup("program") == "/usr/local/lib/omarchy-bwlimit/bwlimit-apply" &&
+      action.lookup("user") == "root" &&
+      subject.user == "@USER@" && subject.local && subject.active) {
+    return polkit.Result.YES;
+  }
+});

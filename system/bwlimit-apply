@@ -1,0 +1,233 @@
+#!/bin/bash
+# Root helper for the Bandwidth Limiter Omarchy shell plugin.
+#
+# Installed to /usr/local/lib/omarchy-bwlimit/bwlimit-apply and run through
+# pkexec. Every argument is treated as untrusted and validated before use;
+# nothing is passed to a shell.
+#
+#   bwlimit-apply clear
+#   bwlimit-apply apply DEV DOWN_KBIT UP_KBIT [CGROUP_PATH DOWN_KBIT UP_KBIT]...
+#
+# 0 kbit means "no limit" for that direction. DEV must be an interface that
+# currently carries a default route. CGROUP_PATH is relative to /sys/fs/cgroup
+# and must be a systemd scope belonging to the calling user.
+#
+# The helper only ever creates and removes its own objects: an HTB root qdisc
+# with handle 1:, an ingress qdisc on the same device, the ifb device "bwl0"
+# and the nftables table "inet omarchy_bwlimit". It refuses to touch a device
+# that already has a non-default qdisc. It never changes packet or connection
+# mark bits outside its own range (CT_MASK), so VPN/firewall marks survive.
+
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+umask 022
+
+IFB=bwl0
+TABLE=omarchy_bwlimit
+RUNDIR=/run/omarchy-bwlimit
+UNLIMITED_KBIT=10000000 # 10 Gbit/s ceiling used when only per-app limits exist
+MAX_APPS=64
+CT_SHIFT=24
+CT_MASK=0x7f000000      # conntrack mark bits owned by this helper (values 1..127)
+
+die() { echo "bwlimit-apply: $*" >&2; exit 2; }
+
+valid_kbit() { [[ $1 =~ ^[0-9]{1,8}$ ]]; }
+
+valid_dev() {
+  [[ $1 =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || return 1
+  [[ $1 != . && $1 != .. && $1 != lo && $1 != "$IFB" ]] || return 1
+  [[ -e /sys/class/net/$1 ]]
+}
+
+# Interfaces that currently carry an IPv4 or IPv6 default route.
+default_route_dev() {
+  local d
+  for d in $( { ip -4 route show default; ip -6 route show default; } 2>/dev/null |
+    sed -n 's/.* dev \([^ ]*\).*/\1/p'); do
+    [[ $d == "$1" ]] && return 0
+  done
+  return 1
+}
+
+valid_cgroup() {
+  local path=$1 uid=${PKEXEC_UID:-}
+  [[ $path =~ ^user\.slice/user-([0-9]+)\.slice/user@([0-9]+)\.service/[A-Za-z0-9@._:\\/-]+\.scope$ ]] || return 1
+  # Only the invoking user's own apps (root may pass any user).
+  if [[ -n $uid ]]; then
+    [[ ${BASH_REMATCH[1]} == "$uid" && ${BASH_REMATCH[2]} == "$uid" ]] || return 1
+  fi
+  [[ $path != *..* && $path != *//* ]] || return 1
+  # Backslashes are only allowed as systemd \xNN escapes.
+  local stripped=${path//\\x[0-9a-f][0-9a-f]/}
+  [[ $stripped != *\\* ]] || return 1
+  [[ -d /sys/fs/cgroup/$path ]]
+}
+
+quantum() { # bytes per round, clamped to keep HTB quiet at all rates
+  local q=$(( $1 * 1000 / 8 / 10 ))
+  if (( q < 1514 )); then q=1514; fi
+  if (( q > 200000 )); then q=200000; fi
+  echo "$q"
+}
+
+ours_root()    { tc qdisc show dev "$1" root 2>/dev/null | grep -q '^qdisc htb 1: root'; }
+has_ingress()  { tc qdisc show dev "$1" ingress 2>/dev/null | grep -q '^qdisc ingress ffff:'; }
+
+# A device is free if its root qdisc is a kernel default (handle 0:) or
+# noqueue, and it has no ingress qdisc.
+device_free() {
+  local root
+  root=$(tc qdisc show dev "$1" root 2>/dev/null | head -n1)
+  [[ -z $root || $root == "qdisc noqueue 0: "* || $root =~ ^qdisc\ [a-z_]+\ 0:\ root ]] || return 1
+  ! has_ingress "$1"
+}
+
+teardown() {
+  local dev
+  if [[ -r $RUNDIR/dev ]]; then
+    dev=$(<"$RUNDIR/dev")
+    if valid_dev "$dev"; then
+      # The state file is only written once the device was verified free, so
+      # an HTB 1: root / ingress qdisc on it was created by this helper.
+      if ours_root "$dev"; then tc qdisc del dev "$dev" root 2>/dev/null || true; fi
+      if has_ingress "$dev"; then tc qdisc del dev "$dev" ingress 2>/dev/null || true; fi
+    fi
+  fi
+  if ip -d link show "$IFB" 2>/dev/null | grep -q ' ifb '; then
+    ip link del "$IFB" 2>/dev/null || true
+  fi
+  nft delete table inet "$TABLE" 2>/dev/null || true
+  rm -f "$RUNDIR/dev"
+}
+
+# build_tree DEV TOTAL_KBIT DIRECTION(1=down,2=up)
+build_tree() {
+  local dev=$1 total=$2 dir=$3 rate i app_rate cls
+  rate=$total
+  if (( rate == 0 )); then rate=$UNLIMITED_KBIT; fi
+
+  tc qdisc add dev "$dev" root handle 1: htb default fff0
+  tc class add dev "$dev" parent 1: classid 1:1 htb rate "${rate}kbit" ceil "${rate}kbit" quantum "$(quantum "$rate")"
+  tc class add dev "$dev" parent 1:1 classid 1:fff0 htb rate "${rate}kbit" ceil "${rate}kbit" quantum "$(quantum "$rate")"
+  tc qdisc add dev "$dev" parent 1:fff0 fq_codel
+
+  for (( i = 0; i < ${#APP_PATHS[@]}; i++ )); do
+    if (( dir == 1 )); then app_rate=${APP_DOWN[i]}; else app_rate=${APP_UP[i]}; fi
+    if (( app_rate == 0 )); then continue; fi
+    if (( app_rate > rate )); then app_rate=$rate; fi
+    cls=$(printf '%x' $(( 0x100 + i )))
+    tc class add dev "$dev" parent 1:1 classid "1:$cls" htb rate "${app_rate}kbit" ceil "${app_rate}kbit" quantum "$(quantum "$app_rate")"
+    tc qdisc add dev "$dev" parent "1:$cls" fq_codel
+    # Download side: classify by the helper's conntrack-mark bits, which the
+    # ingress connmark action copies into the packet mark.
+    if (( dir == 1 )); then
+      tc filter add dev "$dev" parent 1: protocol all prio 1 \
+        handle "$(printf '0x%x/%s' $(( (i + 1) << CT_SHIFT )) "$CT_MASK")" fw classid "1:$cls"
+    fi
+  done
+}
+
+cmd=${1:-}
+shift || true
+
+case $cmd in
+  clear|apply) ;;
+  *) die "usage: bwlimit-apply clear | apply DEV DOWN UP [CGROUP DOWN UP]..." ;;
+esac
+
+# Serialize concurrent calls (widget timers, CLI).
+mkdir -p "$RUNDIR"
+chmod 755 "$RUNDIR"
+exec 9>"$RUNDIR/lock"
+flock -w 30 9 || die "another update is still running"
+
+if [[ $cmd == clear ]]; then
+  teardown
+  exit 0
+fi
+
+(( $# >= 3 )) || die "apply needs DEV DOWN UP"
+DEV=$1 DOWN=$2 UP=$3
+shift 3
+valid_dev "$DEV" || die "invalid device"
+default_route_dev "$DEV" || die "device has no default route"
+if ! valid_kbit "$DOWN" || ! valid_kbit "$UP"; then die "invalid rate"; fi
+
+APP_PATHS=() APP_DOWN=() APP_UP=()
+while (( $# > 0 )); do
+  (( $# >= 3 )) || die "app entries need CGROUP DOWN UP"
+  # A scope can vanish between the user's scan and this call; skip it quietly.
+  if valid_cgroup "$1"; then
+    if ! valid_kbit "$2" || ! valid_kbit "$3"; then die "invalid app rate"; fi
+    if (( $2 > 0 || $3 > 0 )); then
+      APP_PATHS+=("$1") APP_DOWN+=("$2") APP_UP+=("$3")
+    fi
+  elif [[ -e /sys/fs/cgroup/$1 ]]; then
+    die "invalid cgroup path"
+  fi
+  shift 3
+done
+(( ${#APP_PATHS[@]} <= MAX_APPS )) || die "too many apps"
+
+teardown
+
+any_down=$(( DOWN > 0 )) any_up=$(( UP > 0 ))
+for (( i = 0; i < ${#APP_PATHS[@]}; i++ )); do
+  if (( APP_DOWN[i] > 0 )); then any_down=1; fi
+  if (( APP_UP[i] > 0 )); then any_up=1; fi
+done
+if (( !any_down && !any_up )); then exit 0; fi
+
+if ! device_free "$DEV"; then
+  die "$DEV already has custom traffic shaping; refusing to replace it"
+fi
+if ip link show "$IFB" >/dev/null 2>&1; then
+  die "a device named $IFB already exists"
+fi
+
+# From here on everything on $DEV is ours; undo partial setups on failure.
+echo "$DEV" > "$RUNDIR/dev"
+done_ok=0
+trap 'if (( !done_ok )); then teardown; fi' EXIT
+
+# Per-app classification. Upload: set the packet priority to the app's HTB
+# class (no mark changes, so no re-routing). Download: remember the app in the
+# helper's own conntrack-mark bits, leaving all other mark bits untouched.
+if (( ${#APP_PATHS[@]} > 0 )); then
+  {
+    echo "table inet $TABLE {"
+    echo "  chain output {"
+    echo "    type filter hook output priority mangle; policy accept;"
+    for (( i = 0; i < ${#APP_PATHS[@]}; i++ )); do
+      path=${APP_PATHS[i]}
+      level=$(( $(tr -cd / <<<"$path" | wc -c) + 1 ))
+      stmt=""
+      if (( APP_UP[i] > 0 )); then
+        stmt+=$(printf ' meta priority set 1:%x' $(( 0x100 + i )))
+      fi
+      if (( APP_DOWN[i] > 0 )); then
+        stmt+=$(printf ' ct mark set ct mark and 0x%x or 0x%x' $(( ~CT_MASK & 0xffffffff )) $(( (i + 1) << CT_SHIFT )))
+      fi
+      printf '    socket cgroupv2 level %d "%s"%s\n' "$level" "$path" "$stmt"
+    done
+    echo "  }"
+    echo "}"
+  } | nft -f -
+fi
+
+# Upload: shape on the real interface.
+if (( any_up )); then build_tree "$DEV" "$UP" 2; fi
+
+# Download: redirect ingress to an IFB device (copying the connection mark
+# into the packet mark first) and shape there.
+if (( any_down )); then
+  ip link add "$IFB" type ifb
+  ip link set "$IFB" up
+  tc qdisc add dev "$DEV" handle ffff: ingress
+  tc filter add dev "$DEV" parent ffff: protocol all prio 1 matchall \
+    action connmark action mirred egress redirect dev "$IFB"
+  build_tree "$IFB" "$DOWN" 1
+fi
+
+done_ok=1

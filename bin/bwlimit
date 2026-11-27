@@ -1,0 +1,413 @@
+#!/usr/bin/python3 -I
+"""User-side controller for the io.github.matyasholba.bandwidth-limiter shell plugin.
+
+Keeps the limits in ~/.config/omarchy/bwlimit.json (Mbit/s, 0 = unlimited),
+finds running apps that use the network, and hands the result to the root
+helper through pkexec whenever the effective rules change.
+
+  bwlimit status
+  bwlimit set-global DOWN UP
+  bwlimit set-app NAME DOWN UP
+  bwlimit remove-app NAME
+  bwlimit clear                    (removes the active profile's limits)
+  bwlimit enable on|off|toggle     (pause/resume without losing limits)
+  bwlimit profile-use NAME
+  bwlimit profile-new NAME         (copy of the active profile)
+  bwlimit profile-rename OLD NEW
+  bwlimit profile-delete NAME
+  bwlimit apply [--force]
+
+Every command prints the current status as JSON.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+HELPER = "/usr/local/lib/omarchy-bwlimit/bwlimit-apply"
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "omarchy", "bwlimit.json")
+RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "omarchy-bwlimit")
+APPLIED = os.path.join(RUNTIME, "applied")
+CGROOT = "/sys/fs/cgroup"
+MAX_MBIT = 100000.0
+NAME_RE = re.compile(r"^[A-Za-z0-9 ._+:@-]{1,32}$")
+
+last_error = ""
+
+
+def clamp_mbit(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v or v <= 0:
+        return 0.0
+    return round(min(v, MAX_MBIT), 3)
+
+
+DEFAULT_PROFILE = "Default"
+MAX_PROFILES = 16
+
+
+def clean_profile_name(name):
+    if not isinstance(name, str):
+        return ""
+    name = " ".join(name.split())
+    if not name or len(name) > 24 or not name.isprintable():
+        return ""
+    return name
+
+
+def empty_limits():
+    return {"global": {"down": 0.0, "up": 0.0}, "apps": {}}
+
+
+def clean_limits(raw):
+    lim = empty_limits()
+    if not isinstance(raw, dict):
+        return lim
+    g = raw.get("global") if isinstance(raw.get("global"), dict) else {}
+    lim["global"] = {"down": clamp_mbit(g.get("down")), "up": clamp_mbit(g.get("up"))}
+    apps = raw.get("apps") if isinstance(raw.get("apps"), dict) else {}
+    for name, a in list(apps.items())[:64]:
+        if isinstance(name, str) and NAME_RE.match(name) and isinstance(a, dict):
+            down, up = clamp_mbit(a.get("down")), clamp_mbit(a.get("up"))
+            if down or up:
+                lim["apps"][name] = {"down": down, "up": up}
+    return lim
+
+
+def load_config():
+    """{"enabled": bool, "active": name, "profiles": {name: limits}}; the old
+    single-profile format ({"global", "apps"}) becomes the "Default" profile."""
+    try:
+        with open(CONFIG) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    profiles = {}
+    if isinstance(raw.get("profiles"), dict):
+        for name, lim in list(raw["profiles"].items())[:MAX_PROFILES]:
+            name = clean_profile_name(name)
+            if name and name not in profiles:
+                profiles[name] = clean_limits(lim)
+    elif "global" in raw or "apps" in raw:
+        profiles[DEFAULT_PROFILE] = clean_limits(raw)
+    if not profiles:
+        profiles[DEFAULT_PROFILE] = empty_limits()
+    active = raw.get("active")
+    if active not in profiles:
+        active = next(iter(profiles))
+    return {"enabled": raw.get("enabled", True) is not False, "active": active, "profiles": profiles}
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, CONFIG)
+
+
+def current(cfg):
+    return cfg["profiles"][cfg["active"]]
+
+
+def default_interface():
+    best = None
+    try:
+        with open("/proc/net/route") as f:
+            next(f)
+            for line in f:
+                cols = line.split()
+                if len(cols) < 7 or cols[1] != "00000000":
+                    continue
+                if not int(cols[3], 16) & 0x2:  # RTF_GATEWAY
+                    continue
+                metric = int(cols[6])
+                if best is None or metric < best[1]:
+                    best = (cols[0], metric)
+    except (OSError, ValueError, StopIteration):
+        return ""
+    if not best or not re.match(r"^[A-Za-z0-9_.-]{1,15}$", best[0]):
+        return ""
+    return best[0]
+
+
+def read_int(path, default=0):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def inet_socket_inodes():
+    inodes = set()
+    for name in ("tcp", "tcp6", "udp", "udp6"):
+        try:
+            with open(f"/proc/net/{name}") as f:
+                next(f)
+                for line in f:
+                    cols = line.split()
+                    if len(cols) > 9 and cols[9] != "0":
+                        inodes.add(cols[9])
+        except (OSError, StopIteration):
+            pass
+    return inodes
+
+
+def scope_dirs():
+    uid = os.getuid()
+    base = f"{CGROOT}/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+    for dirpath, dirnames, _ in os.walk(base):
+        for d in list(dirnames):
+            if d.endswith(".scope"):
+                yield os.path.join(dirpath, d)
+                dirnames.remove(d)
+
+
+def scope_pids(path):
+    pids = []
+    try:
+        with open(os.path.join(path, "cgroup.procs")) as f:
+            pids = [int(p) for p in f.read().split()]
+    except (OSError, ValueError):
+        pass
+    return sorted(pids)
+
+
+def comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            name = f.read().strip()
+    except OSError:
+        return ""
+    name = "".join(c for c in name if c.isprintable())
+    return name if NAME_RE.match(name) else ""
+
+
+def pid_uses_inet(pid, inodes):
+    fd_dir = f"/proc/{pid}/fd"
+    try:
+        fds = os.listdir(fd_dir)
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            target = os.readlink(f"{fd_dir}/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target[8:-1] in inodes:
+            return True
+    return False
+
+
+LAUNCHERS = ("Hyprland-", "uwsm-", "flatpak-", "snap.")
+GENERIC = {"xdg-terminal-exec", "uwsm-app", "uwsm", "sh", "bash", "zsh", "env", "setsid", "systemd-run"}
+
+
+def scope_app_name(path, pids):
+    """app-Hyprland-chromium-8a3d989c.scope / app-org.chromium.Chromium-6878.scope -> chromium."""
+    base = os.path.basename(path)
+    name = base[4:] if base.startswith("app-") else base
+    name = name[:-6] if name.endswith(".scope") else name
+    name = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), name)
+    for prefix in LAUNCHERS:
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    name = re.sub(r"-[0-9a-f]{4,}$", "", name)
+    name = re.sub(r"-[0-9]+$", "", name)
+    if "." in name and re.match(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$", name):
+        name = name.rsplit(".", 1)[1]
+    name = name.lower()
+    if not name or name in GENERIC or not NAME_RE.match(name):
+        for pid in pids:
+            c = comm(pid)
+            if c and c not in GENERIC:
+                return c
+        return ""
+    return name
+
+
+def scan_apps():
+    """Return {name: {"scopes": [...], "network": bool}} for running apps."""
+    inodes = inet_socket_inodes()
+    apps = {}
+    for path in scope_dirs():
+        pids = scope_pids(path)
+        if not pids:
+            continue
+        name = scope_app_name(path, pids)
+        if not name:
+            continue
+        entry = apps.setdefault(name, {"scopes": [], "network": False})
+        entry["scopes"].append(os.path.relpath(path, CGROOT))
+        if not entry["network"]:
+            entry["network"] = any(pid_uses_inet(p, inodes) for p in pids[:200])
+    return apps
+
+
+def kbit(mbit):
+    return str(int(round(mbit * 1000)))
+
+
+def desired_args(cfg, iface, running):
+    lim = current(cfg)
+    has_limit = lim["global"]["down"] or lim["global"]["up"]
+    app_args = []
+    for name, a in sorted(lim["apps"].items()):
+        for scope in running.get(name, {}).get("scopes", []):
+            app_args += [scope, kbit(a["down"]), kbit(a["up"])]
+    if not cfg["enabled"] or not iface or (not has_limit and not app_args):
+        return ["clear"]
+    return ["apply", iface, kbit(lim["global"]["down"]), kbit(lim["global"]["up"])] + app_args
+
+
+def read_applied():
+    try:
+        with open(APPLIED) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return ["clear"]
+
+
+def apply(cfg, iface, running, force=False):
+    global last_error
+    args = desired_args(cfg, iface, running)
+    if not force and args == read_applied():
+        return
+    if not os.access(HELPER, os.X_OK):
+        last_error = "helperMissing"
+        return
+    try:
+        proc = subprocess.run(["pkexec", HELPER] + args, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        last_error = f"apply failed: {e}"[:200]
+        return
+    if proc.returncode != 0:
+        last_error = (proc.stderr.strip().splitlines() or ["apply failed"])[-1][:200]
+        return
+    os.makedirs(RUNTIME, exist_ok=True)
+    with open(APPLIED, "w") as f:
+        json.dump(args, f)
+
+
+def status(cfg, iface, running):
+    prof = current(cfg)
+    names = sorted(set(prof["apps"]) | {n for n, a in running.items() if a["network"]}, key=str.lower)
+    apps = []
+    for name in names:
+        lim = prof["apps"].get(name, {"down": 0.0, "up": 0.0})
+        info = running.get(name, {"scopes": [], "network": False})
+        apps.append({
+            "name": name,
+            "running": bool(info["scopes"]),
+            "network": info["network"],
+            "down": lim["down"],
+            "up": lim["up"],
+        })
+    applied = read_applied()
+    return {
+        "interface": iface,
+        "linkMbit": read_int(f"/sys/class/net/{iface}/speed", -1) if iface else -1,
+        "rxBytes": read_int(f"/sys/class/net/{iface}/statistics/rx_bytes") if iface else 0,
+        "txBytes": read_int(f"/sys/class/net/{iface}/statistics/tx_bytes") if iface else 0,
+        "enabled": cfg["enabled"],
+        "activeProfile": cfg["active"],
+        "profiles": list(cfg["profiles"]),
+        "global": prof["global"],
+        "apps": apps,
+        "limitedApps": sum(1 for a in apps if a["down"] or a["up"]),
+        "applied": applied == desired_args(cfg, iface, running),
+        "helperInstalled": os.access(HELPER, os.X_OK),
+        "error": last_error,
+    }
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    cfg = load_config()
+    changed = False
+    force = False
+
+    global last_error
+    prof = current(cfg)
+
+    if cmd == "set-global" and len(argv) == 4:
+        prof["global"] = {"down": clamp_mbit(argv[2]), "up": clamp_mbit(argv[3])}
+        changed = True
+    elif cmd == "set-app" and len(argv) == 5:
+        name = argv[2]
+        if not NAME_RE.match(name):
+            print("invalid app name", file=sys.stderr)
+            return 2
+        down, up = clamp_mbit(argv[3]), clamp_mbit(argv[4])
+        if down or up:
+            prof["apps"][name] = {"down": down, "up": up}
+        else:
+            prof["apps"].pop(name, None)
+        changed = True
+    elif cmd == "remove-app" and len(argv) == 3:
+        prof["apps"].pop(argv[2], None)
+        changed = True
+    elif cmd == "clear" and len(argv) == 2:
+        cfg["profiles"][cfg["active"]] = empty_limits()
+        changed = True
+    elif cmd == "enable" and len(argv) == 3 and argv[2] in ("on", "off", "toggle"):
+        cfg["enabled"] = (not cfg["enabled"]) if argv[2] == "toggle" else argv[2] == "on"
+        changed = True
+    elif cmd == "profile-use" and len(argv) == 3:
+        if argv[2] in cfg["profiles"]:
+            cfg["active"] = argv[2]
+            changed = True
+    elif cmd == "profile-new" and len(argv) == 3:
+        name = clean_profile_name(argv[2])
+        if not name or name in cfg["profiles"] or len(cfg["profiles"]) >= MAX_PROFILES:
+            last_error = "profileName"
+        else:
+            # Start from a copy of the current limits, then tweak.
+            cfg["profiles"][name] = json.loads(json.dumps(prof))
+            cfg["active"] = name
+            changed = True
+    elif cmd == "profile-rename" and len(argv) == 4:
+        old, new = argv[2], clean_profile_name(argv[3])
+        if old not in cfg["profiles"] or not new or (new != old and new in cfg["profiles"]):
+            last_error = "profileName"
+        elif new != old:
+            cfg["profiles"] = {(new if k == old else k): v for k, v in cfg["profiles"].items()}
+            if cfg["active"] == old:
+                cfg["active"] = new
+            changed = True
+    elif cmd == "profile-delete" and len(argv) == 3:
+        if argv[2] in cfg["profiles"] and len(cfg["profiles"]) > 1:
+            del cfg["profiles"][argv[2]]
+            if cfg["active"] == argv[2]:
+                cfg["active"] = next(iter(cfg["profiles"]))
+            changed = True
+    elif cmd == "apply" and len(argv) in (2, 3):
+        force = len(argv) == 3 and argv[2] == "--force"
+    elif cmd != "status" or len(argv) > 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+
+    if changed:
+        save_config(cfg)
+
+    iface = default_interface()
+    running = scan_apps()
+    if cmd != "status":
+        apply(cfg, iface, running, force)
+
+    json.dump(status(cfg, iface, running), sys.stdout)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
