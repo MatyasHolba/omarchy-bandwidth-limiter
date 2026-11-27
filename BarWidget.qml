@@ -206,11 +206,6 @@ Panel {
     editMode = ""
   }
 
-  function clearAll() {
-    expandedApp = ""
-    run(["clear"])
-  }
-
   Process {
     id: proc
     property bool mutating: false
@@ -622,18 +617,6 @@ Panel {
               }
             }
           }
-        }
-
-        Button {
-          visible: root.configured
-          width: parent.width
-          bordered: true
-          iconText: "\u{f0156}"
-          text: strings.t("clearAll")
-          foreground: root.bar.foreground
-          fontFamily: root.bar.fontFamily
-          fontSize: Style.font.bodySmall
-          onClicked: root.clearAll()
         }
       }
     }

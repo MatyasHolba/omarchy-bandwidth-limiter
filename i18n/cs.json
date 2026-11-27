@@ -23,7 +23,6 @@
   "apps.notRunning": "neběží",
   "apps.summary.none": "Bez limitu",
   "apps.summary": "↓ %1  ↑ %2",
-  "clearAll": "Zrušit všechna omezení v tomto profilu",
   "error.helperMissing": "Systémový pomocník ještě není nainstalovaný. Spusťte jednou install.sh z pluginu.",
   "error.apply": "Omezení se nepodařilo použít: %1",
   "pending": "Nastavuji…",

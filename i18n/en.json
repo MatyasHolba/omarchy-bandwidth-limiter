@@ -21,7 +21,6 @@
   "apps.notRunning": "not running",
   "apps.summary.none": "Unlimited",
   "apps.summary": "↓ %1  ↑ %2",
-  "clearAll": "Remove all limits in this profile",
   "error.helperMissing": "The system helper is not installed yet. Run the plugin's install.sh once.",
   "error.apply": "Could not apply limits: %1",
   "pending": "Applying…",
